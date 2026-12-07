@@ -1,0 +1,12 @@
+.git
+.gitignore
+.env
+.venv
+__pycache__
+*.pyc
+*.pyo
+*.log
+README.md
+consumer_cleaner
+producer_github
+docker-compose.yml

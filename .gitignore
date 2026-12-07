@@ -208,6 +208,13 @@ tempCodeRunnerFile.py
 # Ruff stuff:
 .ruff_cache/
 
+# Trained model artifacts
+artifacts/
+!artifacts/
+artifacts/*
+!artifacts/.gitkeep
+/run/
+
 # PyPI configuration file
 .pypirc
 
