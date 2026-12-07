@@ -1,0 +1,33 @@
+{
+  "definition": {
+    "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+    "contentVersion": "1.0.0.0",
+    "triggers": {
+      "Recurrence": {
+        "type": "Recurrence",
+        "recurrence": {
+          "frequency": "Day",
+          "interval": 1,
+          "timeZone": "Romance Standard Time",
+          "schedule": {
+            "hours": ["8"],
+            "minutes": [0]
+          }
+        }
+      }
+    },
+    "actions": {
+      "Start_Producer_ACI": {
+        "type": "Http",
+        "inputs": {
+          "method": "POST",
+          "uri": "https://management.azure.com/subscriptions/0c45fd0d-1341-429a-a3f7-c5e74c721cba/resourceGroups/rg-repogrowth/providers/Microsoft.ContainerInstance/containerGroups/aci-producer-github/start?api-version=2026-07-01",
+          "authentication": {
+            "type": "ManagedServiceIdentity",
+            "audience": "https://management.azure.com/"
+          }
+        }
+      }
+    }
+  }
+}
