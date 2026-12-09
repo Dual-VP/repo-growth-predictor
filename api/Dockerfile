@@ -13,7 +13,7 @@ RUN pip install --no-cache-dir -r /app/api/requirements.txt
 # The artifacts directory is copied when building for Azure. For local
 # Compose, it is replaced by the read-only artifacts volume.
 COPY api /app/api
-COPY ml/artifacts /app/artifacts
+COPY artifacts /app/artifacts
 
 RUN useradd --create-home --uid 10001 appuser \
     && chown -R appuser:appuser /app
