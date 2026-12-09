@@ -9,18 +9,21 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import tempfile
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
-import joblib
 import matplotlib
 
 matplotlib.use("Agg")
 
+import mlflow
+import mlflow.sklearn
 import matplotlib.pyplot as plt
 import pandas as pd
 from dotenv import load_dotenv
+from mlflow.models import infer_signature
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.impute import SimpleImputer
@@ -34,6 +37,7 @@ from sklearn.metrics import (
 )
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder
+from sqlalchemy import create_engine, make_url, text
 
 FEATURE_COLUMNS = [
     "stars",
@@ -61,15 +65,20 @@ QUERY = """
 
 def load_snapshots(database_url: str) -> pd.DataFrame:
     """Load historical snapshots from PostgreSQL, including Azure PostgreSQL."""
-    import psycopg2
-
     connect_args: dict[str, str] = {}
     if os.getenv("AZURE_POSTGRES_SSL", "false").lower() == "true":
         connect_args["sslmode"] = "require"
 
     print("Connexion à PostgreSQL et chargement des snapshots...", flush=True)
-    with psycopg2.connect(database_url, **connect_args) as connection:
-        frame = pd.read_sql_query(QUERY, connection)
+    engine_url = make_url(database_url)
+    if engine_url.drivername == "postgresql":
+        engine_url = engine_url.set(drivername="postgresql+psycopg2")
+    engine = create_engine(engine_url, connect_args=connect_args)
+    try:
+        with engine.connect() as connection:
+            frame = pd.read_sql_query(text(QUERY), connection)
+    finally:
+        engine.dispose()
 
     print(f"{len(frame)} snapshot(s) récupéré(s).", flush=True)
     if frame.empty:
@@ -183,7 +192,10 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         abandonment_days=args.abandonment_days,
     )
     labeled = snapshots.dropna(subset=["target"]).copy()
-    class_distribution = labeled["target"].value_counts().to_dict()
+    class_distribution = {
+        str(label): int(count)
+        for label, count in labeled["target"].value_counts().items()
+    }
     print(
         f"{len(labeled)} snapshot(s) labellisé(s) ; "
         f"répartition des classes : {class_distribution}",
@@ -218,76 +230,83 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
         f"{len(test_frame)} pour le test.",
         flush=True,
     )
-    print("Entraînement du modèle...", flush=True)
-    model = make_model()
-    model.fit(train_frame[FEATURE_COLUMNS], train_frame["target"])
-    print("Évaluation du modèle...", flush=True)
-    predictions = model.predict(test_frame[FEATURE_COLUMNS])
-    report = classification_report(
-        test_frame["target"],
-        predictions,
-        labels=TARGET_LABELS,
-        output_dict=True,
-        zero_division=0,
-    )
-    matrix = confusion_matrix(
-        test_frame["target"], predictions, labels=TARGET_LABELS
-    )
-    metrics: dict[str, Any] = {
-        "accuracy": float(accuracy_score(test_frame["target"], predictions)),
-        "balanced_accuracy": float(
-            balanced_accuracy_score(test_frame["target"], predictions)
-        ),
-        "macro_f1": float(
-            f1_score(
-                test_frame["target"],
-                predictions,
-                labels=TARGET_LABELS,
-                average="macro",
-                zero_division=0,
-            )
-        ),
-        "classification_report": report,
-        "confusion_matrix": matrix.tolist(),
-    }
+    mlflow.set_tracking_uri(os.getenv("MLFLOW_TRACKING_URI", "http://localhost:5000"))
+    mlflow.set_experiment(args.experiment_name)
 
-    run_timestamp = pd.Timestamp.now(tz="UTC")
-    run_id = run_timestamp.strftime("%Y.%m.%d_%H.%M.%S")
-    base_output = Path(args.output)
-    run_dir = base_output.parent / run_id
-    run_dir.mkdir(parents=True, exist_ok=False)
-    output = run_dir / base_output.name
-    confusion_matrix_plot = run_dir / "confusion_matrix.png"
-    print(f"Sauvegarde du run dans {run_dir}...", flush=True)
+    with mlflow.start_run() as active_run:
+        mlflow.log_params(
+            {
+                "horizon_days": args.horizon_days,
+                "rapid_growth_threshold": args.rapid_growth_threshold,
+                "abandonment_days": args.abandonment_days,
+                "train_fraction": args.train_fraction,
+                "n_estimators": 300,
+                "class_weight": "balanced",
+                "random_state": 42,
+                "min_samples_leaf": 2,
+                "feature_columns": json.dumps(FEATURE_COLUMNS),
+                "target_labels": json.dumps(TARGET_LABELS, ensure_ascii=False),
+            }
+        )
+        mlflow.log_metrics(
+            {
+                "snapshot_count": float(len(snapshots)),
+                "labeled_count": float(len(labeled)),
+                "train_count": float(len(train_frame)),
+                "test_count": float(len(test_frame)),
+            }
+        )
 
-    display = ConfusionMatrixDisplay(
-        confusion_matrix=matrix,
-        display_labels=TARGET_LABELS,
-    )
-    figure, axis = plt.subplots(figsize=(8, 6))
-    display.plot(
-        ax=axis,
-        cmap="Blues",
-        values_format="d",
-        xticks_rotation=45,
-    )
-    axis.set_xlabel("Classe prédite")
-    axis.set_ylabel("Classe réelle")
-    axis.set_title("Matrice de confusion (jeu de test)")
-    figure.tight_layout()
-    figure.savefig(confusion_matrix_plot, dpi=150)
-    plt.close(figure)
+        print("Entraînement du modèle...", flush=True)
+        model = make_model()
+        model.fit(train_frame[FEATURE_COLUMNS], train_frame["target"])
+        print("Évaluation du modèle...", flush=True)
+        predictions = model.predict(test_frame[FEATURE_COLUMNS])
+        report = classification_report(
+            test_frame["target"],
+            predictions,
+            labels=TARGET_LABELS,
+            output_dict=True,
+            zero_division=0,
+        )
+        matrix = confusion_matrix(
+            test_frame["target"], predictions, labels=TARGET_LABELS
+        )
+        metrics: dict[str, Any] = {
+            "accuracy": float(accuracy_score(test_frame["target"], predictions)),
+            "balanced_accuracy": float(
+                balanced_accuracy_score(test_frame["target"], predictions)
+            ),
+            "macro_f1": float(
+                f1_score(
+                    test_frame["target"],
+                    predictions,
+                    labels=TARGET_LABELS,
+                    average="macro",
+                    zero_division=0,
+                )
+            ),
+            "classification_report": report,
+            "confusion_matrix": matrix.tolist(),
+        }
+        mlflow.log_metrics(
+            {
+                key: value
+                for key, value in metrics.items()
+                if isinstance(value, (int, float))
+            }
+        )
+        mlflow.log_metrics(
+            {
+                f"{label}_{metric_name}": float(value)
+                for label in TARGET_LABELS
+                for metric_name, value in report[label].items()
+                if metric_name in {"precision", "recall", "f1-score"}
+            }
+        )
 
-    bundle = {
-        "model": model,
-        "feature_columns": FEATURE_COLUMNS,
-        "target_labels": TARGET_LABELS,
-        "label_config": {
-            "horizon_days": args.horizon_days,
-            "rapid_growth_threshold": args.rapid_growth_threshold,
-            "abandonment_days": args.abandonment_days,
-        },
-        "training_metadata": {
+        run_timestamp = pd.Timestamp.now(tz="UTC")
+        metadata = {
             "trained_at": run_timestamp.isoformat(),
             "snapshot_count": int(len(snapshots)),
             "labeled_count": int(len(labeled)),
@@ -295,25 +314,85 @@ def train(args: argparse.Namespace) -> dict[str, Any]:
             "test_count": int(len(test_frame)),
             "cutoff": cutoff.isoformat(),
             "class_distribution": class_distribution,
-            "confusion_matrix_plot": confusion_matrix_plot.name,
             "metrics": metrics,
-        },
-    }
-    joblib.dump(bundle, output)
-    import torch
+        }
+        bundle = {
+            "model": model,
+            "feature_columns": FEATURE_COLUMNS,
+            "target_labels": TARGET_LABELS,
+            "label_config": {
+                "horizon_days": args.horizon_days,
+                "rapid_growth_threshold": args.rapid_growth_threshold,
+                "abandonment_days": args.abandonment_days,
+            },
+            "training_metadata": metadata,
+        }
 
-    pth_output = output.with_suffix(".pth")
-    torch.save(bundle, pth_output)
-    output.with_suffix(".json").write_text(
-        json.dumps(bundle["training_metadata"], indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    print(json.dumps(metrics, indent=2, ensure_ascii=False))
-    print(
-        f"Modèles sauvegardés dans {output} et {pth_output}; "
-        f"matrice de confusion dans {confusion_matrix_plot}.",
-        flush=True,
-    )
+        output = Path(args.output)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        import torch
+
+        torch.save(bundle, output)
+        mlflow.log_artifact(str(output), artifact_path="api_bundle")
+        mlflow.log_params(
+            {
+                "snapshot_count": int(len(snapshots)),
+                "labeled_count": int(len(labeled)),
+                "class_distribution": json.dumps(class_distribution),
+                "temporal_cutoff": cutoff.isoformat(),
+            }
+        )
+
+        with tempfile.TemporaryDirectory(prefix="repo-growth-mlflow-") as temp_dir:
+            temp_path = Path(temp_dir)
+            confusion_matrix_plot = temp_path / "confusion_matrix.png"
+            display = ConfusionMatrixDisplay(
+                confusion_matrix=matrix,
+                display_labels=TARGET_LABELS,
+            )
+            figure, axis = plt.subplots(figsize=(8, 6))
+            display.plot(
+                ax=axis,
+                cmap="Blues",
+                values_format="d",
+                xticks_rotation=45,
+            )
+            axis.set_xlabel("Classe prédite")
+            axis.set_ylabel("Classe réelle")
+            axis.set_title("Matrice de confusion (jeu de test)")
+            figure.tight_layout()
+            figure.savefig(confusion_matrix_plot, dpi=150)
+            plt.close(figure)
+
+            metadata_path = temp_path / "training_metadata.json"
+            metadata_path.write_text(
+                json.dumps(metadata, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            mlflow.log_artifact(str(confusion_matrix_plot), artifact_path="evaluation")
+            mlflow.log_artifact(str(metadata_path), artifact_path="evaluation")
+
+        signature_input = test_frame[FEATURE_COLUMNS].astype("float64").copy()
+        signature = infer_signature(signature_input, predictions)
+        # These exact types were reported by skops for this fitted pipeline.
+        mlflow.sklearn.log_model(
+            sk_model=model,
+            name="repo_growth_model",
+            registered_model_name=args.registered_model_name,
+            signature=signature,
+            input_example=signature_input.head(1),
+            skops_trusted_types=[
+                "numpy.dtype",
+                "sklearn.tree._tree.Tree",
+                "sklearn.compose._column_transformer._RemainderColsList",
+            ],
+        )
+        print(json.dumps(metrics, indent=2, ensure_ascii=False))
+        print(
+            f"Modèle API sauvegardé dans {output}; "
+            f"run MLflow : {active_run.info.run_id}.",
+            flush=True,
+        )
     return metrics
 
 
@@ -326,8 +405,22 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--output",
-        default="run/repo_growth_model.joblib",
-        help="Chemin de base; chaque exécution est enregistrée dans un sous-dossier horodaté.",
+        default=str(
+            Path(__file__).resolve().parents[1]
+            / "artifacts"
+            / "repo_growth_model.pth"
+        ),
+        help="Chemin du bundle modèle utilisé par l'API (par défaut : artifacts/ à la racine du dépôt).",
+    )
+    parser.add_argument(
+        "--experiment-name",
+        default="repo-growth-predictor",
+        help="Nom de l'expérience MLflow.",
+    )
+    parser.add_argument(
+        "--registered-model-name",
+        default="repo-growth-predictor",
+        help="Nom du modèle versionné dans le registre MLflow.",
     )
     parser.add_argument(
         "--horizon-days",

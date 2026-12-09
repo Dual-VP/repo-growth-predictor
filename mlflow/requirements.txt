@@ -1,0 +1,3 @@
+azure-storage-blob==12.28.0
+mlflow[auth]==3.18.0
+psycopg[binary]==3.3.9

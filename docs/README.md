@@ -19,17 +19,20 @@ producer_github  -->  Kafka (github_repo_stats)
                               |
                               v
                          ml/train.py
-                              |
-                 modèle .pth + métriques .json
-                              |
-                              v
-                         API FastAPI
+                         /         \
+                        v           v
+                 MLflow server   bundle .pth
+                 (runs, registre)    |
+                                     v
+                                API FastAPI
 ```
 
 Le producer collecte des snapshots de dépôts GitHub. Le consumer les nettoie
 et les stocke dans `repo_metrics`. Le script ML construit les labels à partir
-de l'évolution future des snapshots, entraîne le modèle et produit un
-artefact. L'API charge ensuite cet artefact et expose les prédictions.
+de l'évolution future des snapshots, entraîne le modèle et enregistre ses
+paramètres, métriques, artefacts et modèle versionné dans MLflow. Il produit
+aussi un bundle `.pth` stable dans `artifacts/`, que l'API charge pour exposer
+les prédictions.
 
 ## 2. Rôle des fichiers
 
@@ -40,9 +43,11 @@ artefact. L'API charge ensuite cet artefact et expose les prédictions.
 | `.env.example` | Modèle des variables d'environnement à copier vers `.env`. |
 | `.gitignore` | Exclut secrets, environnements Python, caches et artefacts ML. |
 | `.dockerignore` | Réduit le contexte envoyé au build de l'image API. |
-| `docker-compose.yml` | Lance Kafka, PostgreSQL, le producer, le consumer et l'API. |
+| `docker-compose.yml` | Lance Kafka, PostgreSQL, le producer, le consumer et l'API; MLflow est activé avec son profil. |
+| `mlflow/Dockerfile` | Image du serveur MLflow 3.18, avec authentification, PostgreSQL et Azure Blob Storage. |
+| `mlflow/entrypoint.py` | Configure la base PostgreSQL persistante de l'authentification et démarre MLflow. |
+| `mlflow/requirements.txt` | Dépendances du serveur MLflow. |
 | `artifacts/.gitkeep` | Conserve le dossier de destination de l'API dans Git. Les vrais modèles ne sont pas versionnés. |
-| `run/` | Historique local des entraînements, avec modèle, métriques et matrice de confusion par run. |
 
 ### Collecte et stockage
 
@@ -60,7 +65,7 @@ artefact. L'API charge ensuite cet artefact et expose les prédictions.
 | Fichier | Rôle |
 |---|---|
 | `ml/train.py` | Extrait les snapshots, prépare les features, crée les labels, entraîne, évalue et sauvegarde le modèle. |
-| `ml/requirements.txt` | Dépendances d'entraînement. |
+| `ml/requirements.txt` | Dépendances d'entraînement, dont le client MLflow. |
 
 Le modèle utilise notamment les étoiles, forks, watchers, issues, commits,
 contributeurs, âge du dépôt et délai depuis le dernier push. Les classes sont
@@ -96,6 +101,33 @@ postgresql://USER:PASSWORD@HOST:5432/repogrowth?sslmode=require
 ```
 
 ## 4. Ordre de lancement recommandé
+
+### Étape 0 : configurer MLflow
+
+Copier `.env.example` vers `.env` si ce n'est pas déjà fait. Renseigner les
+paramètres de PostgreSQL, puis définir `MLFLOW_AUTH_ADMIN_PASSWORD` avec un
+mot de passe fort (au moins 12 caractères) et
+`MLFLOW_FLASK_SERVER_SECRET_KEY` avec une clé aléatoire. Ces valeurs ne
+doivent pas être commitées. Le mot de passe administrateur est requis au
+premier démarrage; après l'initialisation, il peut être retiré de la
+configuration du serveur.
+
+Démarrer MLflow avec son profil Docker Compose :
+
+```bash
+docker compose --profile mlflow up -d postgres mlflow
+docker compose logs -f mlflow
+```
+
+Le serveur est accessible localement sur `http://localhost:5000` et exige
+une authentification HTTP Basic. Pour l'entraînement local, renseigner
+`MLFLOW_TRACKING_USERNAME` et `MLFLOW_TRACKING_PASSWORD` dans `.env` avec
+un utilisateur MLflow autorisé. Pour un premier essai local, il peut s'agir
+de l'administrateur configuré ci-dessus.
+
+Les métadonnées MLflow et les comptes d'authentification utilisent le
+PostgreSQL local de Compose; les fichiers d'artefacts sont conservés dans le
+volume Docker `mlflow_artifacts`.
 
 ### Étape 1 : démarrer les services de collecte
 
@@ -135,20 +167,19 @@ export AZURE_POSTGRES_SSL=true
 python ml/train.py
 ```
 
-Chaque exécution crée un sous-dossier horodaté sous `run/`, contenant :
+Chaque entraînement crée un run dans MLflow avec ses paramètres, ses
+métriques globales et par classe, le rapport de classification, la matrice de
+confusion et les artefacts du modèle. Le modèle sklearn est aussi enregistré
+comme nouvelle version du modèle `repo-growth-predictor`; ces versions ne
+sont pas automatiquement promues ni déployées.
 
-```text
-run/<horodatage>/repo_growth_model.joblib
-run/<horodatage>/repo_growth_model.pth
-run/<horodatage>/repo_growth_model.json
-run/<horodatage>/confusion_matrix.png
-```
-
-Le fichier `.json` contient les métriques et les métadonnées d'entraînement.
-Le `.pth` est généré dans le dossier du run : copie-le manuellement vers
-`artifacts/repo_growth_model.pth` lorsque tu veux le publier pour l'API.
-Garde l'original dans `run/` pour conserver l'historique complet. La matrice
-de confusion est enregistrée comme image PNG à côté des modèles.
+Le bundle compatible avec l'API est enregistré directement dans
+`artifacts/repo_growth_model.pth`. Il n'y a plus de sous-dossier local
+horodaté ni de copie manuelle de `.pth` depuis `run/`. Consulte l'interface
+MLflow pour comparer les runs; son historique est persistant dans PostgreSQL
+et dans le stockage d'artefacts configuré.
+Ce chemin par défaut est résolu depuis la racine du dépôt, même si `train.py`
+est lancé depuis le dossier `ml/`.
 
 Les paramètres de labellisation sont configurables en ligne de commande.
 `--horizon-days` est le délai minimal entre deux observations pour créer un
@@ -174,7 +205,7 @@ pertinents. `python ml/train.py --help` affiche toutes les options.
 
 ### Étape 3 : démarrer l'API
 
-Une fois le fichier `.pth` créé :
+Une fois l'entraînement terminé et le fichier `.pth` créé :
 
 ```bash
 docker compose up -d --build api
@@ -273,7 +304,8 @@ Les appels sans token ou avec un token incorrect retournent HTTP `401`.
 
 ## 8. Construire l'image pour Azure
 
-Le modèle doit être généré avant le build afin d'être copié dans l'image :
+Le bundle de l'API doit être généré avant son build afin d'être copié dans
+l'image :
 
 ```bash
 python ml/train.py
@@ -286,6 +318,46 @@ la base `DATABASE_URL` et `MODEL_VERSIONS` doivent être configurées comme
 variables d'environnement ou secrets du service, ainsi que
 `API_AUTH_TOKEN`. Le volume local défini dans Compose n'est pas nécessaire
 lorsque le modèle est déjà intégré à l'image.
+
+### Déployer le serveur MLflow dans Azure
+
+L'image du serveur est indépendante de l'API et peut être publiée dans le
+même Azure Container Registry :
+
+```bash
+docker build -f mlflow/Dockerfile -t repo-growth-mlflow:3.18.0 .
+az acr login --name <nom-acr>
+docker tag repo-growth-mlflow:3.18.0 <nom-acr>.azurecr.io/repo-growth-mlflow:3.18.0
+docker push <nom-acr>.azurecr.io/repo-growth-mlflow:3.18.0
+```
+
+Dans Azure Container Apps, configure le conteneur pour écouter sur le port
+`5000` et fournis les variables d'environnement suivantes. Les valeurs
+sensibles doivent être des **secrets Container Apps**, jamais intégrées à
+l'image :
+
+| Variable | Valeur |
+|---|---|
+| `MLFLOW_BACKEND_STORE_URI` | URL PostgreSQL Azure avec `sslmode=require`; une base dédiée MLflow est recommandée en production. |
+| `MLFLOW_ARTIFACTS_DESTINATION` | URI privée Azure Blob, par exemple `wasbs://<container>@<storage-account>.blob.core.windows.net/mlflow`. |
+| `AZURE_STORAGE_CONNECTION_STRING` | Chaîne de connexion du compte Blob, stockée comme secret Azure. |
+| `MLFLOW_AUTH_ADMIN_USERNAME` | Nom de l'administrateur initial. |
+| `MLFLOW_AUTH_ADMIN_PASSWORD` | Mot de passe fort, stocké comme secret Azure. |
+| `MLFLOW_FLASK_SERVER_SECRET_KEY` | Clé aléatoire utilisée pour la protection CSRF, stockée comme secret Azure. |
+| `MLFLOW_SERVER_ALLOWED_HOSTS` | Nom d'hôte exact de l'application Container Apps; ne pas autoriser `*` en production. |
+| `MLFLOW_SERVER_CORS_ALLOWED_ORIGINS` | Facultatif; origine HTTPS du client web si l'interface est hébergée sur un autre domaine. |
+
+Configure aussi le tracking client avec l'URL HTTPS de l'application dans
+`MLFLOW_TRACKING_URI`, ainsi qu'un utilisateur MLflow autorisé dans
+`MLFLOW_TRACKING_USERNAME` et `MLFLOW_TRACKING_PASSWORD`. N'expose pas le
+serveur sans authentification; limite également son accès réseau. En
+production, crée un compte dédié aux entraînements plutôt que d'utiliser
+l'administrateur initial.
+
+Le serveur MLflow hébergé dans Azure utilisera PostgreSQL pour ses runs et
+ses comptes, et Azure Blob Storage pour les modèles et autres artefacts. La base PostgreSQL
+qui stocke `repo_metrics` reste distincte dans son rôle; le client
+d'entraînement peut se connecter à chacune via ses variables de connexion.
 
 ## 9. Arrêt et diagnostic
 
