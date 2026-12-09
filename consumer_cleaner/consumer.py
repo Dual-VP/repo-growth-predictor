@@ -8,7 +8,7 @@ load_dotenv()
 
 KAFKA_BROKER = os.getenv("KAFKA_BROKER", "localhost:9092")
 KAFKA_TOPIC = os.getenv("KAFKA_TOPIC", "github_repo_stats")
-DB_CONN_STRING = os.getenv("DATABASE_URL", "postgresql://user:password@localhost:5432/repogrowth")
+DB_CONN_STRING = os.getenv("DATABASE_URL")
 
 def init_db(conn):
     """Crée la table PostgreSQL si elle n'existe pas."""
@@ -88,7 +88,7 @@ def main():
             'security_protocol': 'SASL_SSL',
             'sasl_mechanism': 'PLAIN',
             'sasl_plain_username': '$ConnectionString',
-            'sasl_plain_password': os.getenv("AZURE_EVENT_HUB_CONNECTION_STRING")
+            'sasl_plain_password': os.getenv("AZURE_EVENT_HUBS_CONNECTION_STRING")
         })
 
     consumer = KafkaConsumer(KAFKA_TOPIC, **consumer_config)
